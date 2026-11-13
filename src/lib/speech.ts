@@ -2,7 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 
 /**
  * Text-to-speech: Gemini's neural female voice only. If Gemini TTS fails the answer is just shown as text (no other voice).
- * The answer is spoken sentence by sentence while it streams in, so the voice starts before the text is complete.
+ * The free tier allows only ~10 TTS requests per model per day, so the whole answer is synthesized in ONE request (two or three
+ * only when it is very long) once it is complete, instead of one request per sentence.
  */
 
 /** Markdown / symbols that must not be read aloud. */
@@ -72,17 +73,22 @@ export class Speaker {
   }
 
   feed(delta: string) {
-    this.#buf += delta;
-    const { done, rest } = splitSentences(this.#buf);
-    this.#buf = rest;
-    done.forEach((s) => this.#say(s));
+    this.#buf += delta; // just collect: the voice is requested when the answer is complete
   }
 
-  /** The answer is complete: speak whatever is left, then report idle once the queue drains. */
+  /** The answer is complete: speak it (one clip per ~600 characters), then report idle once the queue drains. */
   end() {
     const { done } = splitSentences(this.#buf, true);
     this.#buf = "";
-    done.forEach((s) => this.#say(s));
+    let chunk = "";
+    for (const sentence of done) {
+      if (chunk && chunk.length + sentence.length > 600) {
+        this.#say(chunk);
+        chunk = "";
+      }
+      chunk += sentence;
+    }
+    if (chunk.trim()) this.#say(chunk);
     this.#ended = true;
     this.#check();
   }

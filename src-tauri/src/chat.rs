@@ -665,8 +665,21 @@ fn extract_text(v: &serde_json::Value) -> String {
 }
 
 /// Female neural voice (Gemini TTS). Fast "lite" model first, regular one as fallback.
-const TTS_MODELS: [&str; 2] = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"];
+/// Gemini speech models, best first. The free tier gives ~10 requests per model per day, so several are chained: when one is out of
+/// quota the next one answers. `true` = Interactions API (returns a WAV); `false` = generateContent (returns raw 24 kHz PCM).
+const TTS_MODELS: [(&str, bool); 4] = [
+    ("gemini-3.8-flash-lite-tts", true),
+    ("gemini-3.8-flash-tts", true),
+    ("gemini-3.1-flash-tts-preview", false),
+    ("gemini-2.5-flash-preview-tts", false),
+];
 const TTS_VOICE: &str = "Aoede";
+
+/// Models whose daily quota ran out, with the moment to try them again (skipped meanwhile so a spent model costs no latency).
+fn tts_spent() -> &'static std::sync::Mutex<std::collections::HashMap<&'static str, std::time::Instant>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, std::time::Instant>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
 
 /// Audio data (base64 WAV) from an Interactions API response.
 fn extract_tts_audio(v: &serde_json::Value) -> Option<String> {
@@ -680,39 +693,80 @@ fn extract_tts_audio(v: &serde_json::Value) -> Option<String> {
         .last()
 }
 
+/// generateContent speech reply: raw PCM (16-bit mono) as base64 -> a playable WAV as base64.
+fn extract_pcm_as_wav(v: &serde_json::Value) -> Option<String> {
+    use base64::Engine;
+    let b64 = v["candidates"][0]["content"]["parts"].as_array()?.iter().find_map(|p| p["inlineData"]["data"].as_str())?;
+    let pcm = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(wav_from_pcm16(&pcm, 24_000)))
+}
+
+fn wav_from_pcm16(pcm: &[u8], rate: u32) -> Vec<u8> {
+    let mut w = Vec::with_capacity(44 + pcm.len());
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    w.extend_from_slice(&1u16.to_le_bytes()); // mono
+    w.extend_from_slice(&rate.to_le_bytes());
+    w.extend_from_slice(&(rate * 2).to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    w.extend_from_slice(pcm);
+    w
+}
+
 /// Text -> speech. Returns the audio as base64 (WAV).
 #[tauri::command]
 pub async fn tts_synthesize(text: String) -> Result<String, String> {
     let key = api_key().ok_or("Falta la API key de Gemini.")?;
-    let client = reqwest::Client::new();
+    let client = shared_client();
     let mut last_err = String::from("No se pudo generar la voz.");
-    for model in TTS_MODELS {
-        let body = serde_json::json!({
-            "model": model,
-            "input": [{"type": "user_input", "content": [{"type": "text", "text": text}]}],
-            "response_format": {"type": "audio"},
-            "generation_config": {"speech_config": [{"voice": TTS_VOICE}]},
-        });
-        let r = client
-            .post("https://generativelanguage.googleapis.com/v1beta/interactions")
+    for (model, interactions) in TTS_MODELS {
+        if tts_spent().lock().unwrap().get(model).is_some_and(|until| *until > std::time::Instant::now()) {
+            continue;
+        }
+        let req = if interactions {
+            client.post("https://generativelanguage.googleapis.com/v1beta/interactions").json(&serde_json::json!({
+                "model": model,
+                "input": [{"type": "user_input", "content": [{"type": "text", "text": text}]}],
+                "response_format": {"type": "audio"},
+                "generation_config": {"speech_config": [{"voice": TTS_VOICE}]},
+            }))
+        } else {
+            client.post(format!("{API_BASE}/{model}:generateContent")).json(&serde_json::json!({
+                "contents": [{"parts": [{"text": text}]}],
+                "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": TTS_VOICE}}}},
+            }))
+        };
+        let r = req
             .header("x-goog-api-key", &key)
-            .timeout(std::time::Duration::from_secs(20))
-            .json(&body)
+            .timeout(std::time::Duration::from_secs(25))
             .send()
             .await
             .map_err(|e| format!("Sin conexión: {e}"))?;
         let status = r.status();
         let txt = r.text().await.unwrap_or_default();
         if !status.is_success() {
-            eprintln!("[tts] {model} -> HTTP {status}: {}", txt.chars().take(300).collect::<String>());
+            eprintln!("[tts] {model} -> HTTP {status}: {}", txt.chars().take(200).collect::<String>());
             last_err = friendly_http_error(status.as_u16(), &txt);
+            if status.as_u16() == 429 {
+                // "limit: N requests per day" => rest it for a while; a per-minute limit => a short rest
+                let rest = if txt.contains("per day") { 20 * 60 } else { 30 };
+                tts_spent().lock().unwrap().insert(model, std::time::Instant::now() + std::time::Duration::from_secs(rest));
+            }
             continue;
         }
         let v: serde_json::Value = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
-        if let Some(a) = extract_tts_audio(&v) {
+        let audio = if interactions { extract_tts_audio(&v) } else { extract_pcm_as_wav(&v) };
+        if let Some(a) = audio {
+            eprintln!("[tts] {model} OK ({} caracteres de texto)", text.chars().count());
             return Ok(a);
         }
-        eprintln!("[tts] {model}: respuesta sin audio: {}", txt.chars().take(300).collect::<String>());
+        eprintln!("[tts] {model}: respuesta sin audio: {}", txt.chars().take(200).collect::<String>());
     }
     Err(last_err)
 }
@@ -1119,6 +1173,13 @@ mod tests {
         assert!(needs_web("busca el precio del dólar"));
         assert!(!needs_web("qué es la fotosintesis"));
         assert!(!needs_web("ponme un recordatorio para hoy a las 5"));
+    }
+    #[test]
+    fn wav_header_is_valid() {
+        let w = wav_from_pcm16(&[1, 0, 2, 0], 24_000);
+        assert_eq!(&w[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes([w[40], w[41], w[42], w[43]]), 4);
+        assert_eq!(w.len(), 48);
     }
     #[test]
     fn tool_schema_is_gemini_shaped() {
