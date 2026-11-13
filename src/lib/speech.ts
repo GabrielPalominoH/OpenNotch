@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 /**
- * Text-to-speech: Gemini's neural female voice (falls back to the Windows voices of `speechSynthesis` if it fails).
+ * Text-to-speech: Gemini's neural female voice only. If Gemini TTS fails the answer is just shown as text (no other voice).
  * The answer is spoken sentence by sentence while it streams in, so the voice starts before the text is complete.
  */
 
@@ -45,19 +45,9 @@ export function splitSentences(buf: string, final = false): { done: string[]; re
   return { done, rest };
 }
 
-function pickVoice(): SpeechSynthesisVoice | undefined {
-  const es = speechSynthesis.getVoices().filter((v) => v.lang.toLowerCase().startsWith("es"));
-  return es.find((v) => /natural|online/i.test(v.name)) ?? es.find((v) => /helena|sabina|elvira|laura/i.test(v.name)) ?? es[0];
-}
-
-/** Neural voice (Gemini TTS, else local Kokoro) as a playable blob URL; rejects when unavailable (quota, offline...). */
+/** Gemini TTS clip as a playable blob URL; rejects when unavailable (quota, offline...). */
 async function neuralClip(text: string): Promise<string> {
-  let b64: string;
-  try {
-    b64 = await invoke<string>("tts_synthesize", { text }); // Gemini TTS (female neural voice)
-  } catch {
-    b64 = await invoke<string>("tts_local", { text }); // offline Kokoro if Gemini is saturated / offline
-  }
+  const b64 = await invoke<string>("tts_synthesize", { text }); // Gemini TTS (female neural voice)
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -107,7 +97,6 @@ export class Speaker {
       this.#audio.pause();
       this.#audio = null;
     }
-    speechSynthesis.cancel();
   }
 
   /** Sentences are synthesized right away (in parallel) but played strictly in order. */
@@ -122,7 +111,7 @@ export class Speaker {
       const url = await clip;
       if (gen !== this.#gen) return;
       if (url) await this.#play(url, gen, raw);
-      else await this.#fallback(text, gen, raw);
+      else await this.#silent(gen, raw);
       if (gen !== this.#gen) return;
       this.#pending = Math.max(0, this.#pending - 1);
       this.#check();
@@ -152,23 +141,10 @@ export class Speaker {
     });
   }
 
-  /** Windows voice, only when the neural one failed. */
-  #fallback(text: string, gen: number, raw: string): Promise<void> {
-    return new Promise((resolve) => {
-      const u = new SpeechSynthesisUtterance(text);
-      const v = pickVoice();
-      if (v) u.voice = v;
-      u.lang = v?.lang ?? "es-ES";
-      u.rate = 1.05;
-      u.onstart = () => {
-        if (gen !== this.#gen) return;
-        this.onStart();
-        this.onSentence(raw);
-      };
-      u.onend = () => resolve();
-      u.onerror = () => resolve();
-      speechSynthesis.speak(u);
-    });
+  /** Gemini TTS failed: no other voice, but the text still has to appear. */
+  #silent(gen: number, raw: string): Promise<void> {
+    if (gen === this.#gen) this.onSentence(raw);
+    return Promise.resolve();
   }
 
   #check() {

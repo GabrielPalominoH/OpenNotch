@@ -3,8 +3,6 @@ mod memory;
 mod chat;
 #[cfg(windows)]
 mod media;
-mod g2p_es;
-mod localtts;
 mod mic;
 mod screen;
 mod pomodoro;
@@ -786,7 +784,6 @@ pub fn run() {
             mic::mic_stop,
             mic::mic_cancel,
             chat::tts_synthesize,
-            localtts::tts_local,
             mic::debug_transcribe,
             get_bar_settings,
             pomodoro::pomo_control,
@@ -808,7 +805,6 @@ pub fn run() {
             #[cfg(windows)]
             media::spawn_watcher(app.handle().clone());
             audio::spawn(app.handle().clone());
-            localtts::preload(app.handle().clone());
             mic::warmup(app.handle().clone());
             build_tray(app)?;
             win.show()?;

@@ -31,7 +31,6 @@ tauri-plugin-notification = "2.8.0"
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 base64 = "0.23.1"
-sherpa-onnx = "2.0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 
