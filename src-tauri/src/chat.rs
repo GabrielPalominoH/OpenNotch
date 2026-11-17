@@ -9,6 +9,8 @@ const ACCOUNT: &str = "gemini_api_key";
 const DEFAULT_MODEL: &str = "gemini-3.5-flash-lite";
 /// Tried in order when the chosen model is overloaded / rate-limited / unavailable.
 const FALLBACK_MODELS: [&str; 2] = ["gemini-3.1-flash-lite", "gemini-3.8-flash"];
+/// Setting value meaning "choose the fastest model automatically".
+const AUTO_MODEL: &str = "auto";
 const API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
 const SYSTEM_BASE: &str = "You are OpenNotch, a fast assistant that lives in a notch at the top of the user's Windows screen. \
@@ -23,6 +25,7 @@ pub struct ChatMessage {
 
 #[derive(Serialize, Deserialize)]
 struct Settings {
+    /// "auto" (default) = pick the model that answers fastest right now; anything else = that exact model first.
     model: String,
 }
 
@@ -63,7 +66,7 @@ fn load_model(app: &AppHandle) -> String {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
         .map(|s| s.model)
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+        .unwrap_or_else(|| AUTO_MODEL.to_string())
 }
 
 #[tauri::command]
@@ -428,16 +431,23 @@ fn strip_tags(s: &str) -> String {
     decode_entities(out.trim())
 }
 
+fn hex_val(c: u8) -> u8 {
+    (c as char).to_digit(16).unwrap_or(0) as u8
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
+        // Bytes, not `&s[i+1..i+3]`: slicing a str in the middle of a multi-byte char ("%aé") panics, and a panic aborts the app.
+        if b[i] == b'%' {
+            if let Some([h, l]) = b.get(i + 1..i + 3).map(|x| [x[0], x[1]]) {
+                if h.is_ascii_hexdigit() && l.is_ascii_hexdigit() {
+                    out.push((hex_val(h) << 4) | hex_val(l));
+                    i += 3;
+                    continue;
+                }
             }
         }
         out.push(b[i]);
@@ -560,19 +570,47 @@ fn parse_ddg(html: &str) -> Vec<SearchHit> {
 
 /// Visible text of an HTML page (scripts/styles dropped, whitespace collapsed).
 fn html_to_text(html: &str) -> String {
-    let mut cleaned = html.to_string();
-    for tag in ["script", "style", "noscript", "svg", "head"] {
-        let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
-        while let Some(a) = cleaned.to_lowercase().find(&open) {
-            let lower = cleaned.to_lowercase();
-            let Some(b) = lower[a..].find(&close) else {
-                cleaned.truncate(a);
-                break;
-            };
-            cleaned.replace_range(a..a + b + close.len(), " ");
+    // Work on at most ~400 KB; cut on a char boundary.
+    let mut end = html.len().min(400_000);
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let html = &html[..end];
+    // ASCII lowercase keeps every byte offset valid for `html` (a full Unicode `to_lowercase` can change lengths and make the
+    // slices below land inside a character, which panics and aborts the app). One pass, no repeated copies.
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut pos = 0;
+    // `<head>` must not match `<header>`: the tag name has to end right after the name
+    let find_open = |from: usize, tag: &str| -> Option<usize> {
+        let open = format!("<{tag}");
+        let mut at = from;
+        while let Some(i) = lower[at..].find(&open) {
+            let p = at + i;
+            match lower.as_bytes().get(p + open.len()) {
+                Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r') | None => return Some(p),
+                _ => at = p + open.len(),
+            }
+        }
+        None
+    };
+    loop {
+        let next = ["script", "style", "noscript", "svg", "head"].into_iter().filter_map(|tag| find_open(pos, tag).map(|p| (p, tag))).min_by_key(|x| x.0);
+        let Some((a, tag)) = next else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        out.push_str(&html[pos..a]);
+        let close = format!("</{tag}>");
+        match lower[a..].find(&close) {
+            Some(b) => {
+                out.push(' ');
+                pos = a + b + close.len();
+            }
+            None => break, // unterminated: drop the rest
         }
     }
-    strip_tags(&cleaned).split_whitespace().collect::<Vec<_>>().join(" ")
+    strip_tags(&out).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// One-off multimodal request: the screenshot plus the user's question; returns Gemini's description/answer.
@@ -586,7 +624,7 @@ async fn ask_about_image(app: &AppHandle, question: &str, jpeg: &[u8]) -> Result
         ]}],
         "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024},
     });
-    let client = reqwest::Client::new();
+    let client = shared_client();
     let models = candidate_models(&load_model(app));
     let mut last_err = String::from("No pude analizar la pantalla.");
     for (i, model) in models.iter().enumerate() {
@@ -625,7 +663,7 @@ pub async fn transcribe_wav(app: &AppHandle, wav: &[u8]) -> Result<String, Strin
         ]}],
         "generationConfig": {"temperature": 0, "maxOutputTokens": 512},
     });
-    let client = reqwest::Client::new();
+    let client = shared_client();
     let models = candidate_models(&load_model(app));
     let mut last_err = String::from("No se pudo transcribir el audio.");
     for (i, model) in models.iter().enumerate() {
@@ -771,7 +809,45 @@ pub async fn tts_synthesize(text: String) -> Result<String, String> {
     Err(last_err)
 }
 
+/// Recent time-to-first-byte per model (exponential average) and when it was measured.
+fn latency_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, (f64, std::time::Instant)>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (f64, std::time::Instant)>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+const NEUTRAL_MS: f64 = 1500.0;
+
+fn record_latency(model: &str, ms: f64) {
+    let mut m = latency_store().lock().unwrap_or_else(|e| e.into_inner());
+    let v = match m.get(model) {
+        Some((old, _)) => old * 0.6 + ms * 0.4,
+        None => ms,
+    };
+    m.insert(model.to_string(), (v, std::time::Instant::now()));
+}
+
+/// Measured latency, drifting back to neutral with a 10-minute half-life: a model that was slow once gets another chance later.
+fn effective_latency(model: &str) -> f64 {
+    let m = latency_store().lock().unwrap_or_else(|e| e.into_inner());
+    match m.get(model) {
+        None => NEUTRAL_MS,
+        Some((v, at)) => {
+            let w = 0.5f64.powf(at.elapsed().as_secs_f64() / 600.0);
+            v * w + NEUTRAL_MS * (1.0 - w)
+        }
+    }
+}
+
 fn candidate_models(primary: &str) -> Vec<String> {
+    if primary == AUTO_MODEL {
+        // The two Flash-Lite models are interchangeable for this app: the faster one goes first (the default wins unless the other
+        // is clearly faster, 25 %+). The bigger, slower model stays as the last resort.
+        let (a, b) = (DEFAULT_MODEL, FALLBACK_MODELS[0]);
+        let mut v: Vec<String> = if effective_latency(b) < effective_latency(a) * 0.75 { vec![b.into(), a.into()] } else { vec![a.into(), b.into()] };
+        for m in &FALLBACK_MODELS[1..] {
+            v.push(m.to_string());
+        }
+        return v;
+    }
     let mut v = vec![primary.to_string()];
     for m in FALLBACK_MODELS {
         if !v.iter().any(|x| x == m) {
@@ -843,10 +919,16 @@ async fn first_response(
     models: &[String],
     t0: std::time::Instant,
 ) -> Result<reqwest::Response, String> {
-    type Rq = tauri::async_runtime::JoinHandle<Result<reqwest::Response, String>>;
-    let launch = |m: &String| -> Rq {
+    type Rq = tauri::async_runtime::JoinHandle<(String, std::time::Instant, Result<reqwest::Response, String>)>;
+    let mut launched: Vec<(String, std::time::Instant)> = Vec::new();
+    let mut launch = |m: &String| -> Rq {
         let (c, m2, k, b) = (client.clone(), m.clone(), key.to_string(), body.clone());
-        tauri::async_runtime::spawn(async move { request_model(c, m2, k, b).await })
+        launched.push((m.clone(), std::time::Instant::now()));
+        tauri::async_runtime::spawn(async move {
+            let started = std::time::Instant::now();
+            let r = request_model(c, m2.clone(), k, b).await;
+            (m2, started, r)
+        })
     };
     let mut last_err = String::from("Ningún modelo respondió.");
     let mut handles: Vec<Rq> = Vec::new();
@@ -876,9 +958,23 @@ async fn first_response(
         };
         let (res, _, rest) = done;
         handles = rest;
-        match res.map_err(|e| e.to_string()).and_then(|r| r) {
+        let (model, started, outcome) = match res {
+            Ok(x) => x,
+            Err(e) => {
+                for h in handles {
+                    h.abort();
+                }
+                return Err(e.to_string());
+            }
+        };
+        match outcome {
             Ok(r) if r.status().is_success() => {
-                eprintln!("[chat] respuesta OK tras {:?}", t0.elapsed());
+                record_latency(&model, started.elapsed().as_millis() as f64);
+                // Models that were raced and lost had not answered yet: that is at least how long they took.
+                for (m, at) in launched.iter().filter(|(m, _)| *m != model) {
+                    record_latency(m, (at.elapsed().as_millis() as f64).max(HEDGE_AFTER.as_millis() as f64));
+                }
+                eprintln!("[chat] {model} respondió en {:?} (turno {:?})", started.elapsed(), t0.elapsed());
                 for h in handles {
                     h.abort();
                 }
@@ -886,6 +982,7 @@ async fn first_response(
             }
             Ok(r) => {
                 let status = r.status().as_u16();
+                record_latency(&model, 8000.0); // errors / quota: treat as very slow so the next question prefers the other model
                 let text = r.text().await.unwrap_or_default();
                 last_err = friendly_http_error(status, &text);
                 eprintln!("[chat] HTTP {status} tras {:?}", t0.elapsed());
@@ -1039,7 +1136,7 @@ async fn memory_json(app: &AppHandle, prompt: String) -> Option<serde_json::Valu
         "generationConfig": {"temperature": 0, "maxOutputTokens": 400, "responseMimeType": "application/json", "thinkingConfig": {"thinkingLevel": "minimal"}},
     });
     let client = shared_client();
-    let model = load_model(app);
+    let model = candidate_models(&load_model(app))[0].clone();
     let send = |b: &serde_json::Value| client.post(format!("{API_BASE}/{model}:generateContent")).header("x-goog-api-key", &key).timeout(std::time::Duration::from_secs(20)).json(b).send();
     let mut r = send(&body).await.ok()?;
     if r.status().as_u16() == 400 {
@@ -1180,6 +1277,25 @@ mod tests {
         assert_eq!(&w[0..4], b"RIFF");
         assert_eq!(u32::from_le_bytes([w[40], w[41], w[42], w[43]]), 4);
         assert_eq!(w.len(), 48);
+    }
+    #[test]
+    fn decoders_survive_multibyte_text() {
+        assert_eq!(percent_decode("a%20b%aé%4"), "a b%aé%4");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+        let html = "<html><head><title>x</title></head><body><header>Menú İİİ</header><script>var a='</SCRIPT'; </script><p>Hola &amp; adiós</p><style>p{}</style></body></html>";
+        let t = html_to_text(html);
+        assert!(t.contains("Menú") && t.contains("Hola") && !t.contains("var a") && !t.contains("p{}"), "{t}");
+        assert_eq!(html_to_text("<p>texto</p><script>sin cierre"), "texto");
+    }
+    #[test]
+    fn auto_model_prefers_the_faster_flash_lite() {
+        assert_eq!(candidate_models(AUTO_MODEL)[0], DEFAULT_MODEL);
+        record_latency(DEFAULT_MODEL, 9000.0);
+        record_latency(FALLBACK_MODELS[0], 800.0);
+        let v = candidate_models(AUTO_MODEL);
+        assert_eq!(v[0], FALLBACK_MODELS[0]);
+        assert_eq!(v.last().unwrap(), FALLBACK_MODELS[1]); // the big model stays last
+        assert_eq!(candidate_models("gemini-3.8-flash")[0], "gemini-3.8-flash"); // an explicit choice is respected
     }
     #[test]
     fn tool_schema_is_gemini_shaped() {
