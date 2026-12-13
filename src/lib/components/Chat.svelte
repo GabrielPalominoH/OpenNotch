@@ -18,7 +18,12 @@
   let copied = $state(false);
   // Footer (Copiar / Nuevo chat) appears once an answer is complete
   const canAct = $derived(
-    !chat.busy && chat.voice === "idle" && chat.messages.length > 0 && chat.messages.at(-1)?.role === "assistant" && !!chat.messages.at(-1)?.content,
+    !chat.busy &&
+      chat.voice === "idle" &&
+      chat.messages.length > 0 &&
+      chat.messages.at(-1)?.role === "assistant" &&
+      !!chat.messages.at(-1)?.content &&
+      chat.messages.at(-1)?.source !== "voice",
   );
   async function copyAnswer() {
     const t = chat.messages.at(-1)?.content ?? "";
@@ -37,14 +42,79 @@
     (keyEl ?? inputEl)?.focus();
   }
 
-  /** `/memoria` lists what the assistant has learned about the user; `/olvidar todo` wipes it. */
+  type MemoryHit = { title: string; text: string; kind: string; score: number };
+
+  /** `/memoria buscar <texto>` consults the local hybrid index (keywords + embeddings). */
+  async function searchMemory(query: string) {
+    const hits = (await invoke("memory_search", { query, limit: 6 })) as MemoryHit[];
+    chat.messages.push({
+      role: "assistant",
+      content: hits.length
+        ? "Esto encontré en mi memoria:\n\n" + hits.map((h) => `- [${h.kind}] ${h.title}: ${h.text}`).join("\n\n")
+        : "No encontré nada sobre eso en mi memoria.",
+    });
+  }
+
+  /** `/memoria` lists what the assistant has learned; `/olvidar todo` wipes it. */
   async function showMemory(wipe: boolean) {
     if (wipe) await invoke("memory_clear");
-    const facts = (await invoke("memory_list")) as string[];
-    chat.messages.push({ role: "assistant", content: wipe ? "Listo, olvidé todo lo que sabía de ti." : facts.length ? "Esto es lo que sé de ti:\n\n" + facts.map((f) => `- ${f}`).join("\n") + "\n\nPuedes decirme «olvida que…» o escribir `/olvidar todo`." : "Todavía no sé nada de ti. Voy aprendiendo de lo que me preguntes." });
+    const [facts, ideas, own] = await Promise.all([
+      invoke<string[]>("memory_list"),
+      invoke<string[]>("memory_ideas"),
+      invoke<string[]>("memory_assistant"),
+    ]);
+    if (wipe) {
+      chat.messages.push({ role: "assistant", content: "Listo, olvidé todo lo que sabía de ti." });
+      return;
+    }
+    const parts: string[] = [];
+    if (facts.length) parts.push("**Sobre ti:**\n" + facts.map((f) => `- ${f}`).join("\n"));
+    if (ideas.length) parts.push("**Ideas y proyectos:**\n" + ideas.map((i) => `- ${i}`).join("\n"));
+    if (own.length) parts.push("**Mis propios gustos y posturas:**\n" + own.map((a) => `- ${a}`).join("\n"));
+    chat.messages.push({
+      role: "assistant",
+      content: parts.length
+        ? parts.join("\n\n") +
+          "\n\nComandos: `/habitos`, `/ideas`, `/memoria buscar <texto>`, `/memoria limpiar`, `/olvidar todo`."
+        : "Todavía no sé nada guardado. Voy aprendiendo de lo que conversemos.",
+    });
+  }
+
+  /** `/habitos` lists the repeated patterns the assistant detected. */
+  async function showHabits() {
+    const habits = (await invoke("memory_habits")) as string[];
+    chat.messages.push({
+      role: "assistant",
+      content: habits.length
+        ? "Hábitos que he notado en ti:\n\n" + habits.map((h) => `- ${h}`).join("\n")
+        : "Todavía no he detectado hábitos claros. Necesito verte repetir cosas unas cuantas veces.",
+    });
+  }
+
+  /** `/ideas` lists saved ideas and projects. */
+  async function showIdeas() {
+    const ideas = (await invoke("memory_ideas")) as string[];
+    chat.messages.push({
+      role: "assistant",
+      content: ideas.length
+        ? "Ideas y proyectos guardados:\n\n" + ideas.map((i) => `- ${i}`).join("\n")
+        : "Todavía no hay ideas guardadas. Cuéntame algún proyecto o dime que recuerde una idea.",
+    });
+  }
+
+  /** `/memoria limpiar` removes near-duplicate facts and habits. */
+  async function cleanMemory() {
+    const removed = (await invoke("memory_dedupe")) as number;
+    chat.messages.push({
+      role: "assistant",
+      content: removed
+        ? `Limpié ${removed} ${removed === 1 ? "recuerdo duplicado" : "recuerdos duplicados"}.`
+        : "No encontré recuerdos duplicados. Todo está ordenado.",
+    });
   }
 
   function submit() {
+    if (chat.busy) return;
     const text = draft;
     draft = "";
     if (text.trim().toLowerCase() === "/nuevo") {
@@ -52,8 +122,27 @@
       return;
     }
     const cmd = text.trim().toLowerCase();
+    if (cmd.startsWith("/memoria buscar ")) {
+      const query = text.trim().slice("/memoria buscar ".length).trim();
+      if (query) {
+        void searchMemory(query);
+        return;
+      }
+    }
+    if (cmd === "/memoria limpiar") {
+      void cleanMemory();
+      return;
+    }
     if (cmd === "/memoria" || cmd === "/olvidar todo") {
       void showMemory(cmd === "/olvidar todo");
+      return;
+    }
+    if (cmd === "/habitos" || cmd === "/hábitos") {
+      void showHabits();
+      return;
+    }
+    if (cmd === "/ideas") {
+      void showIdeas();
       return;
     }
     chat.send(text, "text");
@@ -164,6 +253,13 @@
     </div>
     {#if canAct}
       <div class="foot">
+        <button
+          class="fbtn"
+          class:on={chat.reading}
+          aria-pressed={chat.reading}
+          title={chat.reading ? "Detener la lectura" : "Escuchar la última respuesta"}
+          onclick={() => chat.toggleReadLast()}
+        >{chat.reading ? "Detener" : "Escuchar"}</button>
         <button class="fbtn" onclick={copyAnswer}>{copied ? "Copiado" : "Copiar"}</button>
         <button class="fbtn" onclick={() => chat.clear()}>Nuevo chat</button>
       </div>
@@ -280,6 +376,9 @@
   }
   .fbtn:hover {
     background: rgba(255, 255, 255, 0.22);
+  }
+  .fbtn.on {
+    background: rgba(255, 255, 255, 0.3);
   }
   .fbtn:active {
     transform: scale(0.95);

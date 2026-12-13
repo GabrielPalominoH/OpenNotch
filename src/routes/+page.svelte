@@ -707,7 +707,7 @@
             <div class="status">
               <svg class="ring" viewBox="0 0 24 24" aria-hidden="true">
                 <circle cx="12" cy="12" r="9" class="rt" />
-                <circle cx="12" cy="12" r="9" class="rf" stroke-dasharray="56.55" stroke-dashoffset={56.55 * (1 - ((now.getSeconds() + 1) / 60))} />
+                <circle cx="12" cy="12" r="9" class="rf" class:wrap={now.getSeconds() === 0} stroke-dasharray="56.55" stroke-dashoffset={56.55 * (1 - ((now.getSeconds() + 1) / 60))} />
               </svg>
               <span class="date">{dateStr}</span>
               <b>{timeStr}</b>
@@ -1105,6 +1105,9 @@
     stroke: #30d158;
     stroke-linecap: round;
     transition: stroke-dashoffset 1s linear;
+  }
+  .rf.wrap {
+    transition: none;
   }
   .ringcard {
     position: absolute;

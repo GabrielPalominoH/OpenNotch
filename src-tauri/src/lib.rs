@@ -203,14 +203,14 @@ mod backdrop {
             let unchanged = hash == last_hash && s.frame.lock().unwrap().1 == generation;
             if unchanged {
                 std::thread::sleep(Duration::from_millis(30)); // still desktop: sample at ~30 Hz instead of flat out
-            }
-            if !unchanged {
+            } else {
                 last_hash = hash;
                 seq += 1;
                 for (i, v) in [cw, ch, req.logical[0], req.logical[1], req.logical[2], req.logical[3]].iter().enumerate() {
                     out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
                 }
                 *s.frame.lock().unwrap() = (seq, generation, out);
+                std::thread::sleep(Duration::from_millis(16)); // cap live backdrop capture at ~60 Hz
             }
         }
     }
@@ -349,19 +349,39 @@ fn hide_from_taskbar(win: &WebviewWindow) {
         SetWindowLongPtrW(h, GWL_EXSTYLE, want);
     }
 }
+#[cfg(windows)]
+fn window_class(h: windows_sys::Win32::Foundation::HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+#[cfg(windows)]
+fn is_transient_system_window(class: &str) -> bool {
+    matches!(class, "#32768" | "tooltips_class32" | "IME" | "MSCTFIME UI")
+}
+
 /// Other visible top-level windows of this process (e.g. the single-instance helper window) would make dock launchers list the app,
-/// so anything visible besides the notch itself is hidden.
+/// so stray helper windows besides the notch itself are hidden — while keeping Win32 popup menus (`#32768`, e.g. the tray menu),
+/// tooltips, IME candidate windows, and popups owned by the notch untouched.
 #[cfg(windows)]
 fn hide_stray_windows(win: &WebviewWindow) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, SW_HIDE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, GW_OWNER, SW_HIDE};
     unsafe extern "system" fn each(h: HWND, keep: LPARAM) -> i32 {
         unsafe {
             let mut pid = 0u32;
             GetWindowThreadProcessId(h, &mut pid);
             if pid == GetCurrentProcessId() && h as isize != keep && IsWindowVisible(h) != 0 {
-                ShowWindow(h, SW_HIDE);
+                if GetWindow(h, GW_OWNER) as isize == keep {
+                    return 1;
+                }
+                let class = window_class(h);
+                if !is_transient_system_window(&class) {
+                    ShowWindow(h, SW_HIDE);
+                }
             }
         }
         1
@@ -373,10 +393,38 @@ fn hide_stray_windows(win: &WebviewWindow) {
     }
 }
 
+/// True when a visible popup menu (`#32768`, e.g. the tray menu) belonging to this process is currently open.
+#[cfg(windows)]
+fn own_menu_open() -> bool {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+    unsafe extern "system" fn each(h: HWND, found: LPARAM) -> i32 {
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid == GetCurrentProcessId() && IsWindowVisible(h) != 0 && window_class(h) == "#32768" {
+                *(found as *mut bool) = true;
+                return 0;
+            }
+        }
+        1
+    }
+    let mut found = false;
+    unsafe {
+        EnumWindows(Some(each), &mut found as *mut bool as LPARAM);
+    }
+    found
+}
+#[cfg(not(windows))]
+fn own_menu_open() -> bool {
+    false
+}
+
 #[cfg(not(windows))]
 fn hide_from_taskbar(_win: &WebviewWindow) {}
 
-/// True when a visible, topmost window sits above ours in the z-order.
+/// True when a visible, topmost window sits above ours in the z-order (ignoring transient menus/tooltips).
 #[cfg(windows)]
 fn covered_by_topmost(own: isize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindow, GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE, GW_HWNDPREV, WS_EX_TOPMOST};
@@ -385,7 +433,10 @@ fn covered_by_topmost(own: isize) -> bool {
         let mut guard = 0;
         while !h.is_null() && guard < 64 {
             if IsWindowVisible(h) != 0 && GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0 {
-                return true;
+                let class = window_class(h);
+                if !is_transient_system_window(&class) {
+                    return true;
+                }
             }
             h = GetWindow(h, GW_HWNDPREV);
             guard += 1;
@@ -481,7 +532,7 @@ fn cursor_info(_hwnd: isize) -> Option<CursorInfo> {
 /// True when the foreground window is the desktop/shell (nothing else is in front).
 #[cfg(windows)]
 fn desktop_in_front(own_hwnd: isize) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, IsIconic, IsWindowVisible};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindowVisible};
     unsafe {
         let fg = GetForegroundWindow();
         // Nothing focused, our own window, or a minimized/hidden window still "focused" after
@@ -489,9 +540,7 @@ fn desktop_in_front(own_hwnd: isize) -> bool {
         if fg.is_null() || fg as isize == own_hwnd || IsIconic(fg) != 0 || IsWindowVisible(fg) == 0 {
             return true;
         }
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
-        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        let class = window_class(fg);
         matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
     }
 }
@@ -527,6 +576,7 @@ fn spawn_window_loop(win: WebviewWindow) {
         let mut peek_until: Option<Instant> = None;
         let mut desktop = true;
         let mut was_down = false;
+        let mut was_in_use = false;
         loop {
             std::thread::sleep(Duration::from_millis(16));
             tick = tick.wrapping_add(1);
@@ -549,11 +599,14 @@ fn spawn_window_loop(win: WebviewWindow) {
                 }
             }
             if hidden {
+                was_down = left_button_down(); // keep GetAsyncKeyState bit 0 drained while hidden
+                was_in_use = IN_USE.load(Ordering::Relaxed);
                 continue;
             }
             // Something topmost (a dock, its menu bar) got above us: climb back at once (checked every tick, so the dip lasts
             // ~16 ms instead of up to 100 ms, which was the "vibration"); an extra raise every ~1 s as a safety net.
-            if covered_by_topmost(hwnd) || tick % 60 == 0 {
+            // Never fight our own open tray popup menu (`#32768`), or it can get pushed behind / dismissed.
+            if !own_menu_open() && (covered_by_topmost(hwnd) || tick % 60 == 0) {
                 raise_topmost(&win);
             }
             if tick % 15 == 0 {
@@ -575,11 +628,14 @@ fn spawn_window_loop(win: WebviewWindow) {
             }
 
             // Clicks outside the notch never reach the webview (click-through), so detect them here.
+            // Ignore any click bit lingering from the tick that just opened the notch (`!was_in_use && in_use`).
+            let in_use = IN_USE.load(Ordering::Relaxed);
             let down = left_button_down();
-            if down && !was_down && !inside && IN_USE.load(Ordering::Relaxed) {
+            if in_use && was_in_use && down && !was_down && !inside {
                 let _ = win.emit("outside-click", ());
             }
             was_down = down;
+            was_in_use = in_use;
 
             // Hot zone: pushing the cursor against the top edge, centered on the notch, peeks it into view.
             let now = Instant::now();
@@ -774,7 +830,12 @@ pub fn run() {
             chat::set_model,
             chat::chat_send,
             memory::memory_list,
+            memory::memory_habits,
+            memory::memory_assistant,
+            memory::memory_ideas,
+            memory::memory_dedupe,
             memory::memory_clear,
+            memory::memory_search,
             media::media_control,
             media::volume_get,
             media::volume_set,
@@ -799,6 +860,8 @@ pub fn run() {
             win.set_ignore_cursor_events(true)?;
             exclude_from_capture(&win);
             hide_from_taskbar(&win);
+            memory::init(app.handle())?;
+            memory::warmup(app.handle().clone());
             app.manage(reminders::open(app.handle())?);
             reminders::spawn_scheduler(app.handle().clone());
             pomodoro::spawn_ticker(app.handle().clone());
@@ -813,4 +876,18 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::is_transient_system_window;
+
+    #[test]
+    fn transient_system_windows_include_menus_and_tooltips() {
+        assert!(is_transient_system_window("#32768"));
+        assert!(is_transient_system_window("tooltips_class32"));
+        assert!(is_transient_system_window("IME"));
+        assert!(is_transient_system_window("MSCTFIME UI"));
+        assert!(!is_transient_system_window("ApplicationFrameWindow"));
+    }
 }
